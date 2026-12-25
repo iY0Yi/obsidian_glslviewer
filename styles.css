@@ -366,7 +366,7 @@ pre.glsl-code-with-viewer[style*="display: none"] {
 
 .glsl-viewer-button {
   background: rgba(0, 0, 0, 0.3) !important;
-  color: white;
+  color: white !important;
   border: none;
   border-radius: 5px;
   padding: 6px 8px;
@@ -424,7 +424,7 @@ pre.glsl-code-with-viewer[style*="display: none"] {
   height: 100%;
   background: rgba(0, 0, 0, 0.33) !important;
   background-color: rgba(0, 0, 0, 0.33) !important;
-  color: white;
+  color: white !important;
   border: none !important;
   border-radius: 0px 0px 0 0;
   box-shadow: none !important;
