@@ -1,4 +1,5 @@
 import { App, PluginSettingTab, Setting, TextComponent, normalizePath } from 'obsidian';
+import { DEFAULT_LIBRARY } from '../utils/shader-includes';
 import { GLSLViewerSettings } from '../types/settings';
 import { ImageFileSuggest } from '../ui/image-suggest';
 import { FolderSuggest } from '../ui/folder-suggest';
@@ -342,6 +343,24 @@ export class GLSLViewerSettingTab extends PluginSettingTab {
 			textureFolderTextComponent.setValue(normalized);
 			void this.plugin.saveSettings();
 		});
+
+		new Setting(containerEl)
+			.setName('Shader library folder')
+			.setDesc('Vault folder for #include paths. Leave blank to use ' + DEFAULT_LIBRARY + '.')
+			.addText(text => {
+				const save = (value: string) => {
+					const folder = this.normalizeUserPath(value) || DEFAULT_LIBRARY;
+					if (folder === this.plugin.settings.libraryFolder) return;
+					this.plugin.settings.libraryFolder = folder;
+					void this.plugin.saveSettings();
+				};
+				text.setPlaceholder(DEFAULT_LIBRARY).setValue(this.plugin.settings.libraryFolder);
+				text.inputEl.addEventListener('change', () => save(text.getValue()));
+				new FolderSuggest(this.app, text.inputEl, path => {
+					text.setValue(path);
+					save(path);
+				});
+			});
 
 		// Templates Folder setting (third priority)
 		let templatesFolderTextComponent: TextComponent;

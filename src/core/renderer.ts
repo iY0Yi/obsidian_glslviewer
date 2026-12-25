@@ -40,6 +40,20 @@ export class GLSLRenderer extends Component {
 	private contextLost: boolean = false;
 	private onContextLostCallback: (() => void) | null = null;
 
+	// Ping-pong floating-point FBO state (multi-pass / feedback accumulation)
+	private usePingPong: boolean = false;
+	private pingPongChannel: number = 0;
+	private pingPongFBOs: (WebGLFramebuffer | null)[] = [null, null];
+	private pingPongTextures: (WebGLTexture | null)[] = [null, null];
+	private pingPongReadIndex: number = 0;
+	private pingPongWidth: number = 0;
+	private pingPongHeight: number = 0;
+	private pingPongFloatMode: 'rgba32f' | 'rgba16f' | 'rgba8' = 'rgba8';
+	private blitProgram: WebGLProgram | null = null;
+	private blitTexUniform: WebGLUniformLocation | null = null;
+	private blitResUniform: WebGLUniformLocation | null = null;
+	private quadBuffer: WebGLBuffer | null = null;
+
 	// Mouse tracking (Shadertoy compatible)
 	private mousePosX: number = 0;
 	private mousePosY: number = 0;
@@ -202,6 +216,7 @@ export class GLSLRenderer extends Component {
 		const program = this.program;
 		const gl = this.gl;
 		gl.useProgram(program);
+		this.uniforms = {};
 
 		const assignUniform = (uniformName: ShaderUniformName) => {
 			const location = gl.getUniformLocation(program, uniformName);
@@ -244,7 +259,11 @@ export class GLSLRenderer extends Component {
 			1, 1,
 		]);
 
+		if (this.quadBuffer) {
+			gl.deleteBuffer(this.quadBuffer);
+		}
 		const buffer = gl.createBuffer();
+		this.quadBuffer = buffer;
 		gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
 		gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
 
@@ -255,6 +274,218 @@ export class GLSLRenderer extends Component {
 		}
 		gl.enableVertexAttribArray(positionLocation);
 		gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+	}
+
+	/**
+	 * Enable floating-point ping-pong FBO feedback on the specified iChannel slot (0..3).
+	 * Allows progressive accumulation, state buffers, and front-to-back slice rendering.
+	 */
+	enablePingPong(channelIndex: number = 0): void {
+		this.usePingPong = true;
+		this.pingPongChannel = Math.max(0, Math.min(3, Math.floor(channelIndex)));
+		this.frameCount = 0;
+		this.currentTime = 0.0;
+		if (this.gl && this.canvas) {
+			this.initPingPongBuffers();
+		}
+	}
+
+	/**
+	 * Clear both ping-pong FBOs and reset frame counter to 0.
+	 */
+	resetPingPong(): void {
+		if (!this.gl || !this.usePingPong) return;
+		const gl = this.gl;
+		this.frameCount = 0;
+		this.currentTime = 0.0;
+		this.pingPongReadIndex = 0;
+		for (let i = 0; i < 2; i++) {
+			const fbo = this.pingPongFBOs[i];
+			if (fbo) {
+				gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+				gl.clearColor(0, 0, 0, 0);
+				gl.clear(gl.COLOR_BUFFER_BIT);
+			}
+		}
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+	}
+
+	getPingPongFormat(): 'rgba32f' | 'rgba16f' | 'rgba8' {
+		return this.pingPongFloatMode;
+	}
+
+	private destroyPingPongBuffers(): void {
+		if (!this.gl) return;
+		const gl = this.gl;
+		for (let i = 0; i < 2; i++) {
+			if (this.pingPongFBOs[i]) {
+				gl.deleteFramebuffer(this.pingPongFBOs[i]);
+				this.pingPongFBOs[i] = null;
+			}
+			if (this.pingPongTextures[i]) {
+				gl.deleteTexture(this.pingPongTextures[i]);
+				this.pingPongTextures[i] = null;
+			}
+		}
+		this.pingPongWidth = 0;
+		this.pingPongHeight = 0;
+		this.pingPongReadIndex = 0;
+	}
+
+	private createBlitProgram(): void {
+		if (!this.gl || !this.shaderCompiler || this.blitProgram) return;
+		const gl = this.gl;
+		const blitFrag = this.isWebGL2
+			? `#version 300 es
+precision highp float;
+uniform sampler2D uBuffer;
+out vec4 fragColor;
+void main() {
+	vec3 col = texelFetch(uBuffer, ivec2(gl_FragCoord.xy), 0).rgb;
+	fragColor = vec4(col, 1.0);
+}`
+			: `precision mediump float;
+uniform sampler2D uBuffer;
+uniform vec2 uResolution;
+void main() {
+	vec3 col = texture2D(uBuffer, gl_FragCoord.xy / max(uResolution, vec2(1.0))).rgb;
+	gl_FragColor = vec4(col, 1.0);
+}`;
+		const result = this.shaderCompiler.compileProgram(blitFrag);
+		if (result.success) {
+			this.blitProgram = result.program;
+			this.blitTexUniform = gl.getUniformLocation(this.blitProgram, 'uBuffer');
+			this.blitResUniform = gl.getUniformLocation(this.blitProgram, 'uResolution');
+		}
+	}
+
+	private tryCreatePingPongPair(width: number, height: number, mode: 'rgba32f' | 'rgba16f' | 'rgba8'): boolean {
+		if (!this.gl) return false;
+		const gl = this.gl;
+		let internalFormat: number = gl.RGBA;
+		let format: number = gl.RGBA;
+		let type: number = gl.UNSIGNED_BYTE;
+
+		if (this.isWebGL2 && isWebGL2Context(gl)) {
+			if (mode === 'rgba32f') {
+				if (!gl.getExtension('EXT_color_buffer_float')) return false;
+				internalFormat = gl.RGBA32F;
+				format = gl.RGBA;
+				type = gl.FLOAT;
+			} else if (mode === 'rgba16f') {
+				if (!gl.getExtension('EXT_color_buffer_half_float') && !gl.getExtension('EXT_color_buffer_float')) {
+					return false;
+				}
+				internalFormat = gl.RGBA16F;
+				format = gl.RGBA;
+				type = gl.HALF_FLOAT;
+			}
+		} else if (mode !== 'rgba8') {
+			return false;
+		}
+
+		const fbos: WebGLFramebuffer[] = [];
+		const textures: WebGLTexture[] = [];
+
+		for (let i = 0; i < 2; i++) {
+			const tex = gl.createTexture();
+			const fbo = gl.createFramebuffer();
+			if (!tex || !fbo) {
+				if (tex) gl.deleteTexture(tex);
+				if (fbo) gl.deleteFramebuffer(fbo);
+				for (const t of textures) gl.deleteTexture(t);
+				for (const f of fbos) gl.deleteFramebuffer(f);
+				return false;
+			}
+
+			gl.bindTexture(gl.TEXTURE_2D, tex);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+			gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, null);
+
+			gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+			const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+			if (status !== gl.FRAMEBUFFER_COMPLETE) {
+				gl.deleteTexture(tex);
+				gl.deleteFramebuffer(fbo);
+				for (const t of textures) gl.deleteTexture(t);
+				for (const f of fbos) gl.deleteFramebuffer(f);
+				gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+				return false;
+			}
+
+			gl.clearColor(0, 0, 0, 0);
+			gl.clear(gl.COLOR_BUFFER_BIT);
+
+			textures.push(tex);
+			fbos.push(fbo);
+		}
+
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		gl.bindTexture(gl.TEXTURE_2D, null);
+
+		this.pingPongFBOs = fbos;
+		this.pingPongTextures = textures;
+		this.pingPongWidth = width;
+		this.pingPongHeight = height;
+		this.pingPongReadIndex = 0;
+		this.pingPongFloatMode = mode;
+		return true;
+	}
+
+	private initPingPongBuffers(): void {
+		if (!this.gl || !this.canvas) return;
+		const width = Math.max(1, this.canvas.width);
+		const height = Math.max(1, this.canvas.height);
+
+		this.destroyPingPongBuffers();
+		this.createBlitProgram();
+
+		// Prefer full RGBA32F, gracefully fall back to RGBA16F then RGBA8
+		if (
+			!this.tryCreatePingPongPair(width, height, 'rgba32f') &&
+			!this.tryCreatePingPongPair(width, height, 'rgba16f')
+		) {
+			this.tryCreatePingPongPair(width, height, 'rgba8');
+		}
+	}
+
+	private bindQuadForProgram(program: WebGLProgram): void {
+		if (!this.gl || !this.quadBuffer) return;
+		const gl = this.gl;
+		gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+		const positionLocation = gl.getAttribLocation(program, 'position');
+		if (positionLocation !== -1) {
+			gl.enableVertexAttribArray(positionLocation);
+			gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+		}
+	}
+
+	private blitPingPongToScreen(): void {
+		if (!this.gl || !this.canvas || !this.blitProgram) return;
+		const readTex = this.pingPongTextures[this.pingPongReadIndex];
+		if (!readTex) return;
+
+		const gl = this.gl;
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+		gl.useProgram(this.blitProgram);
+		this.bindQuadForProgram(this.blitProgram);
+
+		gl.activeTexture(gl.TEXTURE0);
+		gl.bindTexture(gl.TEXTURE_2D, readTex);
+		if (this.blitTexUniform) {
+			gl.uniform1i(this.blitTexUniform, 0);
+		}
+		if (this.blitResUniform) {
+			gl.uniform2f(this.blitResUniform, this.canvas.width, this.canvas.height);
+		}
+
+		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 	}
 
 	play() {
@@ -285,17 +516,39 @@ export class GLSLRenderer extends Component {
 		this.animationId = requestAnimationFrame(this.animate);
 	}
 
-	private render() {
+	private render(presentToScreen: boolean = true) {
 		if (!this.program || !this.gl || this.contextLost) return;
 
 		const gl = this.gl;
+		if (!this.canvas) return;
+
+		// Ensure ping-pong buffers match canvas dimensions when active
+		if (this.usePingPong && (
+			!this.pingPongFBOs[0] ||
+			this.pingPongWidth !== this.canvas.width ||
+			this.pingPongHeight !== this.canvas.height
+		)) {
+			this.initPingPongBuffers();
+		}
+
+		const writeIndex = 1 - this.pingPongReadIndex;
+		const useFBO = this.usePingPong && !!this.pingPongFBOs[writeIndex] && !!this.pingPongTextures[this.pingPongReadIndex];
+
+		if (useFBO) {
+			gl.bindFramebuffer(gl.FRAMEBUFFER, this.pingPongFBOs[writeIndex]);
+		} else {
+			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		}
+
 		gl.useProgram(this.program);
+		this.bindQuadForProgram(this.program);
 
 		// Set viewport
-		if (!this.canvas) return;
 		gl.viewport(0, 0, this.canvas.width, this.canvas.height);
 
-		// フレームベースの時間更新
+		// Frame index & time update
+		// In ping-pong mode, start iFrame at 0 on the first frame (Shadertoy convention).
+		const uniformFrame = this.usePingPong ? this.frameCount : this.frameCount + 1;
 		this.currentTime += this.frameDelta;
 		this.frameCount++;
 
@@ -314,7 +567,7 @@ export class GLSLRenderer extends Component {
 		}
 		const frameUniform = this.uniforms.iFrame;
 		if (frameUniform) {
-			gl.uniform1i(frameUniform, this.frameCount);
+			gl.uniform1i(frameUniform, uniformFrame);
 		}
 
 		// Mouse position (Shadertoy compatible)
@@ -335,18 +588,39 @@ export class GLSLRenderer extends Component {
 			);
 		}
 
-		// Bind textures
+		// Bind image textures
 		if (this.textureManager) {
 			this.textureManager.bindTextures(this.uniforms);
+		}
+
+		// Override the configured feedback channel with previous frame's FBO texture
+		if (useFBO) {
+			const readTex = this.pingPongTextures[this.pingPongReadIndex];
+			const chName = `iChannel${this.pingPongChannel}` as ShaderUniformName;
+			const chUniform = this.uniforms[chName];
+			if (readTex && chUniform) {
+				gl.activeTexture(gl.TEXTURE0 + this.pingPongChannel);
+				gl.bindTexture(gl.TEXTURE_2D, readTex);
+				gl.uniform1i(chUniform, this.pingPongChannel);
+			}
 		}
 
 		// Set texture resolutions
 		this.updateTextureResolutions();
 
 		// Draw
-		gl.clearColor(0, 0, 0, 1);
-		gl.clear(gl.COLOR_BUFFER_BIT);
+		if (!useFBO) {
+			gl.clearColor(0, 0, 0, 1);
+			gl.clear(gl.COLOR_BUFFER_BIT);
+		}
 		gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+		if (useFBO) {
+			this.pingPongReadIndex = writeIndex;
+			if (presentToScreen) {
+				this.blitPingPongToScreen();
+			}
+		}
 	}
 
 	async loadTexture(channelIndex: number, imagePath: string): Promise<boolean> {
@@ -361,12 +635,45 @@ export class GLSLRenderer extends Component {
 		// Create array for all channel resolutions [iChannel0, iChannel1, iChannel2, iChannel3]
 		const resolutions: number[] = [];
 		for (let i = 0; i < 4; i++) {
-			const resolution = this.textureManager.getTextureResolution(`iChannel${i}`);
-			resolutions.push(resolution[0], resolution[1], resolution[2]); // width, height, depth
+			if (this.usePingPong && i === this.pingPongChannel && this.canvas) {
+				resolutions.push(this.canvas.width, this.canvas.height, 1.0);
+			} else {
+				const resolution = this.textureManager.getTextureResolution(`iChannel${i}`);
+				resolutions.push(resolution[0], resolution[1], resolution[2]); // width, height, depth
+			}
 		}
 
 		// Send as vec3 array to shader
 		this.gl.uniform3fv(channelResolutionUniform, resolutions);
+	}
+
+	/**
+	 * Render N accumulated frames (for progressive/multi-pass still images) and capture as JPEG blob.
+	 */
+	async captureAccumulated(frames: number, quality: number = 0.92): Promise<Blob | null> {
+		if (!this.program || !this.canvas) {
+			return null;
+		}
+		const totalFrames = Math.max(1, Math.floor(frames));
+		try {
+			if (this.usePingPong) {
+				this.resetPingPong();
+			}
+			for (let i = 0; i < totalFrames; i++) {
+				this.render(i === totalFrames - 1);
+			}
+			return new Promise<Blob | null>((resolve) => {
+				if (!this.canvas) {
+					resolve(null);
+					return;
+				}
+				this.canvas.toBlob((blob) => {
+					resolve(blob);
+				}, 'image/jpeg', quality);
+			});
+		} catch {
+			return null;
+		}
 	}
 
 	/**
@@ -529,9 +836,21 @@ export class GLSLRenderer extends Component {
 			this.textureManager.destroy();
 		}
 
-		if (this.program && this.gl) {
-			this.gl.deleteProgram(this.program);
-			this.program = null;
+		this.destroyPingPongBuffers();
+
+		if (this.gl) {
+			if (this.blitProgram) {
+				this.gl.deleteProgram(this.blitProgram);
+				this.blitProgram = null;
+			}
+			if (this.quadBuffer) {
+				this.gl.deleteBuffer(this.quadBuffer);
+				this.quadBuffer = null;
+			}
+			if (this.program) {
+				this.gl.deleteProgram(this.program);
+				this.program = null;
+			}
 		}
 
 		// Clear uniforms references

@@ -53,13 +53,17 @@ export class TemplateManager {
 		}
 	}
 
+	getTemplatePath(name: string): string {
+		return normalizePath(this.getTemplatesDir() + '/' + name);
+	}
+
 	/**
 	 * Load template file and apply user code
 	 */
 	async loadAndApplyTemplate(templateName: string, userCode: string): Promise<string | null> {
 		try {
 			const adapter = this.app.vault.adapter;
-			const templatePath = `${this.getTemplatesDir()}/${templateName}`;
+			const templatePath = this.getTemplatePath(templateName);
 
 			// Check if template exists
 			const exists = await adapter.exists(normalizePath(templatePath));
@@ -71,7 +75,7 @@ export class TemplateManager {
 			const templateContent = await adapter.read(normalizePath(templatePath));
 
 			// Replace placeholder with user code
-			const result = templateContent.replace('@TEMPLATE_LINES', userCode);
+			const result = templateContent.replace('@TEMPLATE_LINES', () => userCode);
 
 			return result;
 		} catch {
@@ -85,7 +89,7 @@ export class TemplateManager {
 	async templateExists(templateName: string): Promise<boolean> {
 		try {
 			const adapter = this.app.vault.adapter;
-			const templatePath = `${this.getTemplatesDir()}/${templateName}`;
+			const templatePath = this.getTemplatePath(templateName);
 			return await adapter.exists(normalizePath(templatePath));
 		} catch {
 			return false;

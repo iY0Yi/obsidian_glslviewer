@@ -16,6 +16,7 @@ import { ViewerContainer } from './src/ui/viewer-container';
 import { ControlsManager } from './src/ui/controls';
 import { ErrorDisplay } from './src/ui/error-display';
 import { ThumbnailManager } from './src/utils/thumbnail-manager';
+import { expandIncludes } from './src/utils/shader-includes';
 import { TemplateManager } from './src/utils/template-manager';
 import { registerGLSLViewerIcons } from './src/utils/icons';
 
@@ -31,8 +32,25 @@ class GLSLViewerChild extends MarkdownRenderChild {
 		super(viewerContainer.getContainer());
 	}
 
-	getViewerContainer(): ViewerContainer {
-		return this.viewerContainer;
+	dependencies = new Set<string>();
+	private timer?: number;
+	private disposed = false;
+
+	current(viewer: ViewerContainer): boolean {
+		return !this.disposed && this.viewerContainer === viewer;
+	}
+
+	scheduleRefresh(refresh: (viewer: ViewerContainer) => void) {
+		window.clearTimeout(this.timer);
+		this.timer = window.setTimeout(() => {
+			if (this.disposed) return;
+			this.registerLazyCleanup();
+			this.setRenderer(null);
+			// Keep the MarkdownRenderChild root stable and replace the canvas and controls.
+			this.containerEl.empty();
+			this.viewerContainer = new ViewerContainer(this.config, this.containerEl, true);
+			refresh(this.viewerContainer);
+		}, 180);
 	}
 
 	getShaderCode(): string {
@@ -69,6 +87,8 @@ class GLSLViewerChild extends MarkdownRenderChild {
 	}
 
 	onunload(): void {
+		this.disposed = true;
+		window.clearTimeout(this.timer);
 		if (this.lazyCleanup) {
 			this.lazyCleanup();
 			this.lazyCleanup = null;
@@ -83,6 +103,7 @@ export default class GLSLViewerPlugin extends Plugin {
 	settings: GLSLViewerSettings;
 	thumbnailManager: ThumbnailManager;
 	templateManager: TemplateManager;
+	private viewers = new Set<GLSLViewerChild>();
 
 	async onload() {
 		await this.loadSettings();
@@ -95,6 +116,20 @@ export default class GLSLViewerPlugin extends Plugin {
 
 		// Ensure templates directory exists
 		await this.templateManager.ensureTemplatesDir();
+
+		const vault = this.app.vault;
+		this.registerEvent(vault.on('modify', file => this.refreshViewers(file.path)));
+		this.registerEvent(vault.on('create', file => this.refreshViewers(file.path)));
+		this.registerEvent(vault.on('delete', file => this.refreshViewers(file.path)));
+		this.registerEvent(vault.on('rename', (file, oldPath) => {
+			this.refreshViewers(oldPath);
+			this.refreshViewers(file.path);
+		}));
+		this.addCommand({
+			id: 'reload-shader-dependencies',
+			name: 'Reload shader libraries and templates',
+			callback: () => this.refreshViewers(),
+		});
 
 		// Add setting tab
 		this.addSettingTab(new GLSLViewerSettingTab(this.app, this));
@@ -140,32 +175,7 @@ export default class GLSLViewerPlugin extends Plugin {
 		this.templateManager = new TemplateManager(this.app, this.settings, pluginDir);
 		// Ensure the new templates directory exists
 		await this.templateManager.ensureTemplatesDir();
-	}
-
-	/**
-	 * Generate thumbnail for non-autoplay viewers if needed
-	 */
-	private async generateThumbnailIfNeeded(shaderCode: string, glslRenderer: GLSLRenderer, viewerContainer: ViewerContainer, config: ShaderConfig) {
-		try {
-			// Check if thumbnail already exists
-			const thumbnailExists = await this.thumbnailManager.thumbnailExists(shaderCode, config);
-
-			if (thumbnailExists) {
-				await this.displayThumbnail(shaderCode, viewerContainer, config);
-			} else {
-				// Generate thumbnail at 1 second
-				const imageBlob = await glslRenderer.captureAtTime(1.0);
-				if (imageBlob) {
-					// Save thumbnail
-					const savedPath = await this.thumbnailManager.saveThumbnail(shaderCode, imageBlob, config);
-					if (savedPath) {
-						await this.displayThumbnail(shaderCode, viewerContainer, config);
-					}
-				}
-			}
-		} catch {
-			// Silent handling - thumbnails are optional
-		}
+		this.refreshViewers();
 	}
 
 	/**
@@ -182,14 +192,6 @@ export default class GLSLViewerPlugin extends Plugin {
 			// Silent handling - thumbnails are optional
 		}
 	}
-
-	/**
-	 * Clean up any existing GLSL viewer in the given element
-	 */
-
-	/**
-	 * Destroy a viewer container and its associated renderer
-	 */
 
 	private async loadTextures(glslRenderer: GLSLRenderer, config: ShaderConfig) {
 		const texturePromises: Promise<boolean>[] = [];
@@ -272,6 +274,29 @@ export default class GLSLViewerPlugin extends Plugin {
 			config.iChannel2 = this.resolveTexturePath(directive.substring(11).trim());
 		} else if (directive.startsWith('@iChannel3:')) {
 			config.iChannel3 = this.resolveTexturePath(directive.substring(11).trim());
+		} else if (directive.startsWith('@buffer:')) {
+			const bufVal = directive.substring(8).trim().toLowerCase();
+			config.buffer = (bufVal === 'self' || bufVal === 'true' || bufVal === 'pingpong');
+		} else if (directive.startsWith('@bufferChannel:')) {
+			const chVal = parseInt(directive.substring(15).trim(), 10);
+			if (!isNaN(chVal) && chVal >= 0 && chVal <= 3) {
+				config.bufferChannel = chVal;
+			}
+		} else if (directive.startsWith('@frames:')) {
+			const framesVal = parseInt(directive.substring(8).trim(), 10);
+			if (!isNaN(framesVal) && framesVal >= 1) {
+				config.frames = framesVal;
+			}
+		} else if (directive.startsWith('@width:')) {
+			const wVal = parseInt(directive.substring(7).trim(), 10);
+			if (!isNaN(wVal) && wVal >= 16) {
+				config.width = wVal;
+			}
+		} else if (directive.startsWith('@height:')) {
+			const hVal = parseInt(directive.substring(8).trim(), 10);
+			if (!isNaN(hVal) && hVal >= 16) {
+				config.height = hVal;
+			}
 		}
 	}
 
@@ -328,70 +353,96 @@ export default class GLSLViewerPlugin extends Plugin {
 		return codeLines.join('\n');
 	}
 
-	private async createGLSLViewer(viewerContainer: ViewerContainer, shaderCode: string, config: ShaderConfig, child: GLSLViewerChild) {
-		const canvas = viewerContainer.getCanvas();
-		const container = viewerContainer.getContainer();
+	private mountViewer(parent: HTMLElement, shader: string, config: ShaderConfig, ctx: MarkdownPostProcessorContext) {
+		const viewer = new ViewerContainer(config, parent);
+		const child = new GLSLViewerChild(viewer, shader, config);
+		ctx.addChild(child);
+		this.viewers.add(child);
+		child.register(() => this.viewers.delete(child));
+		void this.createGLSLViewer(viewer, shader, config, child);
+	}
 
-		try {
-			if (!config.autoplay) {
-				const thumbnailExists = await this.thumbnailManager.thumbnailExists(shaderCode, config);
-				if (thumbnailExists) {
-					await this.displayThumbnail(shaderCode, viewerContainer, config);
-					this.setupLazyRenderer(viewerContainer, shaderCode, config, child);
-					return;
-				}
-			}
-
-			const glslRenderer = new GLSLRenderer(canvas, this.app);
-			child.setRenderer(glslRenderer);
-			glslRenderer.onContextLost(() => {
-				ErrorDisplay.createAndShow(container, 'WebGL context lost (GPU timeout). Try simplifying the shader.');
-				child.setRenderer(null);
+	private refreshViewers(path?: string) {
+		for (const child of this.viewers) {
+			if (path ? !child.dependencies.has(path) : !child.dependencies.size) continue;
+			child.scheduleRefresh(viewer => {
+				void this.createGLSLViewer(viewer, child.getShaderCode(), child.getConfig(), child);
 			});
+		}
+	}
 
-			let processedShaderCode = shaderCode;
-			if (config.template) {
-				const templateResult = await this.templateManager.loadAndApplyTemplate(config.template, shaderCode);
-				if (templateResult) {
-					processedShaderCode = templateResult;
-				} else {
-					ErrorDisplay.createAndShow(container, `Template not found: ${config.template}`);
-					child.setRenderer(null);
-					return;
-				}
-			}
+	// Keep the unexpanded shader for the editor and for subsequent play/stop cycles.
+	private async prepareShader(shader: string, config: ShaderConfig, child: GLSLViewerChild) {
+		const dependencies = new Set<string>();
+		child.dependencies = dependencies;
+		if (config.template) {
+			dependencies.add(this.templateManager.getTemplatePath(config.template));
+			const template = await this.templateManager.loadAndApplyTemplate(config.template, shader);
+			if (template === null) throw new Error('Template not found: ' + config.template);
+			shader = template;
+		}
+		return expandIncludes(shader, path => {
+			dependencies.add(path);
+			return this.app.vault.adapter.read(path);
+		}, this.settings.libraryFolder);
+	}
 
-			const fullShaderCode = wrapShaderCode(processedShaderCode, glslRenderer.isWebGL2);
-
-			const loadResult = glslRenderer.loadShader(fullShaderCode);
-			if (!loadResult.success) {
-				ErrorDisplay.createAndShow(container, loadResult.error || 'Shader compilation failed!');
-				child.setRenderer(null);
+	private async createGLSLViewer(viewer: ViewerContainer, shader: string, config: ShaderConfig, child: GLSLViewerChild) {
+		try {
+			const processed = await this.prepareShader(shader, config, child);
+			if (!child.current(viewer)) return;
+			if (!config.autoplay && await this.thumbnailManager.thumbnailExists(processed, config)) {
+				await this.displayThumbnail(processed, viewer, config);
+				if (child.current(viewer)) this.setupLazyRenderer(viewer, shader, config, child);
 				return;
 			}
 
-			await this.loadTextures(glslRenderer, config);
+			const renderer = await this.loadRenderer(viewer, shader, config, child, processed);
+			if (!renderer || !child.current(viewer)) return;
+			if (!config.autoplay) {
+				await this.generateThumbnailAndCleanup(processed, renderer, viewer, config, child);
+				return;
+			}
 
 			new ControlsManager(
-				viewerContainer,
-				glslRenderer,
-				config,
-				shaderCode,
-				async (vc, sc, cfg) => this.recreateRenderer(vc, sc, cfg, child),
-				(renderer) => child.setRenderer(renderer)
+				viewer, renderer, config, shader,
+				(vc, sc, cfg) => this.loadRenderer(vc, sc, cfg, child),
+				r => { if (child.current(viewer)) child.setRenderer(r); }
 			);
-
-			if (config.autoplay) {
-				glslRenderer.play();
-			} else {
-				await this.generateThumbnailAndCleanup(shaderCode, glslRenderer, viewerContainer, config, child);
-			}
+			renderer.play();
 		} catch (error) {
-			const errorMessage = (error && typeof error === 'object' && 'message' in error)
-				? (error as Error).message
-				: String(error);
-			ErrorDisplay.createAndShow(container, `Unexpected error: ${errorMessage}`);
+			if (!child.current(viewer)) return;
+			ErrorDisplay.createAndShow(viewer.getContainer(), String(error));
 			child.setRenderer(null);
+		}
+	}
+
+	private async loadRenderer(viewer: ViewerContainer, shader: string, config: ShaderConfig,
+		child: GLSLViewerChild, prepared?: string): Promise<GLSLRenderer | null> {
+		if (!child.current(viewer)) return null;
+		const container = viewer.getContainer();
+		try {
+			const source = prepared ?? await this.prepareShader(shader, config, child);
+			if (!child.current(viewer)) return null;
+			new ErrorDisplay(container).hide();
+			const renderer = new GLSLRenderer(viewer.getCanvas(), this.app);
+			child.setRenderer(renderer);
+			renderer.onContextLost(() => {
+				if (!child.current(viewer)) return;
+				ErrorDisplay.createAndShow(container, 'WebGL context lost (GPU timeout). Try simplifying the shader.');
+				child.setRenderer(null);
+			});
+			const result = renderer.loadShader(wrapShaderCode(source, renderer.isWebGL2));
+			if (!result.success) throw new Error(result.error || 'Shader compilation failed!');
+			if (config.buffer) renderer.enablePingPong(config.bufferChannel ?? 0);
+			await this.loadTextures(renderer, config);
+			return child.current(viewer) && !renderer.getContextLost() ? renderer : null;
+		} catch (error) {
+			if (child.current(viewer)) {
+				ErrorDisplay.createAndShow(container, String(error));
+				child.setRenderer(null);
+			}
+			return null;
 		}
 	}
 
@@ -520,11 +571,7 @@ export default class GLSLViewerPlugin extends Plugin {
 		parent.insertBefore(wrapper, el);
 		parent.removeChild(el);
 
-		const viewerContainer = new ViewerContainer(config, wrapper);
-		const child = new GLSLViewerChild(viewerContainer, shaderCode, config);
-		ctx.addChild(child);
-
-		void this.createGLSLViewer(viewerContainer, shaderCode, config, child);
+		this.mountViewer(wrapper, shaderCode, config, ctx);
 
 		if (!config.hideCode) {
 			const codeBlockContainer = document.createElement('div');
@@ -605,11 +652,7 @@ export default class GLSLViewerPlugin extends Plugin {
 		const config = this.parseShaderConfig(source);
 		const shaderCode = this.extractShaderCode(source);
 
-		const viewerContainer = new ViewerContainer(config, el);
-		const child = new GLSLViewerChild(viewerContainer, shaderCode, config);
-		ctx.addChild(child);
-
-		void this.createGLSLViewer(viewerContainer, shaderCode, config, child);
+		this.mountViewer(el, shaderCode, config, ctx);
 
 		const cleanCode = shaderCode;
 		const codeBlockContainer = document.createElement('div');
@@ -651,53 +694,6 @@ export default class GLSLViewerPlugin extends Plugin {
 	/**
 	 * Recreate renderer after stop (callback for ControlsManager)
 	 */
-	private async recreateRenderer(viewerContainer: ViewerContainer, shaderCode: string, config: ShaderConfig, child: GLSLViewerChild): Promise<GLSLRenderer | null> {
-		const canvas = viewerContainer.getCanvas();
-		const container = viewerContainer.getContainer();
-
-		try {
-			const glslRenderer = new GLSLRenderer(canvas, this.app);
-			child.setRenderer(glslRenderer);
-			glslRenderer.onContextLost(() => {
-				ErrorDisplay.createAndShow(container, 'WebGL context lost (GPU timeout). Try simplifying the shader.');
-				child.setRenderer(null);
-			});
-
-			let processedShaderCode = shaderCode;
-			if (config.template) {
-				const templateResult = await this.templateManager.loadAndApplyTemplate(config.template, shaderCode);
-				if (templateResult) {
-					processedShaderCode = templateResult;
-				} else {
-					ErrorDisplay.createAndShow(container, `Template not found: ${config.template}`);
-					child.setRenderer(null);
-					return null;
-				}
-			}
-
-			const fullShaderCode = wrapShaderCode(processedShaderCode, glslRenderer.isWebGL2);
-
-			const loadResult = glslRenderer.loadShader(fullShaderCode);
-			if (!loadResult.success) {
-				ErrorDisplay.createAndShow(container, loadResult.error || 'Shader compilation failed!');
-				child.setRenderer(null);
-				return null;
-			}
-
-			await this.loadTextures(glslRenderer, config);
-
-			return glslRenderer;
-
-		} catch (error) {
-			const errorMessage = (error && typeof error === 'object' && 'message' in error)
-				? (error as Error).message
-				: String(error);
-			ErrorDisplay.createAndShow(container, `Unexpected error: ${errorMessage}`);
-			child.setRenderer(null);
-			return null;
-		}
-	}
-
 	/**
 * Create normal code block for GLSL code without @viewer directive
 * This function recreates the exact Obsidian reading mode code block structure
@@ -781,43 +777,22 @@ export default class GLSLViewerPlugin extends Plugin {
 		el.setAttribute('data-glsl-processed', 'true');
 	}
 
-	/**
-	 * Generate thumbnail and immediately destroy renderer to free WebGL context
-	 */
-	private async generateThumbnailAndCleanup(shaderCode: string, glslRenderer: GLSLRenderer, viewerContainer: ViewerContainer, config: ShaderConfig, child: GLSLViewerChild) {
+	private async generateThumbnailAndCleanup(processed: string, renderer: GLSLRenderer, viewer: ViewerContainer,
+		config: ShaderConfig, child: GLSLViewerChild) {
 		try {
-			// Check if thumbnail already exists
-			const thumbnailExists = await this.thumbnailManager.thumbnailExists(shaderCode, config);
-
-			if (thumbnailExists) {
-				// Display existing thumbnail
-				await this.displayThumbnail(shaderCode, viewerContainer, config);
-			} else {
-				// Generate thumbnail at 1 second
-				const imageBlob = await glslRenderer.captureAtTime(1.0);
-				if (imageBlob) {
-					// Save thumbnail
-					const savedPath = await this.thumbnailManager.saveThumbnail(shaderCode, imageBlob, config);
-					if (savedPath) {
-						await this.displayThumbnail(shaderCode, viewerContainer, config);
-					}
-				}
+			const image = (config.buffer || (config.frames && config.frames > 1))
+				? await renderer.captureAccumulated(config.frames ?? 1, 0.92)
+				: await renderer.captureAtTime(1.0);
+			if (image && child.current(viewer) && await this.thumbnailManager.saveThumbnail(processed, image, config)) {
+				await this.displayThumbnail(processed, viewer, config);
 			}
-
-			// Immediately unload the renderer to free WebGL context
-			// since this is only for thumbnail generation
-			glslRenderer.unload();
-			child.setRenderer(null);
-
-			// Set up lazy loading for when user wants to actually view the shader
-			this.setupLazyRenderer(viewerContainer, shaderCode, config, child);
-
 		} catch {
-			// Clean up renderer even if thumbnail generation failed
-			glslRenderer.unload();
-			child.setRenderer(null);
-			// Setup lazy loading as fallback
-			this.setupLazyRenderer(viewerContainer, shaderCode, config, child);
+			// A failed thumbnail must not block playing the shader.
+		} finally {
+			if (child.current(viewer)) {
+				child.setRenderer(null);
+				this.setupLazyRenderer(viewer, child.getShaderCode(), config, child);
+			}
 		}
 	}
 }

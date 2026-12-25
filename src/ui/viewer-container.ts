@@ -13,8 +13,8 @@ export class ViewerContainer {
 	private stopButtonIcon: HTMLElement | null = null;
 	private playOverlayIcon: HTMLElement | null = null;
 
-	constructor(config: ShaderConfig, parentEl: HTMLElement) {
-		this.container = this.createContainer(parentEl, config);
+	constructor(config: ShaderConfig, parentEl: HTMLElement, reuseContainer = false) {
+		this.container = reuseContainer ? parentEl : this.createContainer(parentEl, config);
 		this.placeholder = this.createPlaceholder(config);
 		this.canvas = this.createCanvas(config);
 		this.controls = this.createControls();
@@ -42,9 +42,9 @@ export class ViewerContainer {
 		canvas.className = `glsl-viewer-canvas${config.autoplay ? '' : ' hidden'}`;
 
 		// Calculate canvas resolution based on aspect ratio
-		const baseResolution = 800; // Base width resolution
+		const baseResolution = config.width && config.width > 0 ? Math.floor(config.width) : 800;
 		canvas.width = baseResolution;
-		canvas.height = Math.round(baseResolution * config.aspect);
+		canvas.height = config.height && config.height > 0 ? Math.floor(config.height) : Math.round(baseResolution * config.aspect);
 
 		this.container.appendChild(canvas);
 		return canvas;

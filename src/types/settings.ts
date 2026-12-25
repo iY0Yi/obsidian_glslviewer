@@ -1,3 +1,5 @@
+import { DEFAULT_LIBRARY } from '../utils/shader-includes';
+
 export interface TextureShortcut {
 	key: string;
 	path: string;
@@ -10,6 +12,7 @@ export interface GLSLViewerSettings {
 	textureFolder: string;
 	textureShortcuts: TextureShortcut[];
 	templatesFolder: string;
+	libraryFolder: string;
 	thumbnailsFolder: string;
 }
 
@@ -20,5 +23,6 @@ export const DEFAULT_SETTINGS: GLSLViewerSettings = {
 	textureFolder: '',
 	textureShortcuts: [],
 	templatesFolder: 'GLSL Templates',
+	libraryFolder: DEFAULT_LIBRARY,
 	thumbnailsFolder: 'GLSL Thumbnails',
 };

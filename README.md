@@ -120,6 +120,22 @@ vec4 map(vec3 p) {
 ```
 ````
 
+### Shared GLSL libraries
+
+Use `#include "rainforest/components/leaf.glsl"` on its own line in a viewer block or template.
+Both start at **Shader library folder** (default `_glslviewer/libraries` in the vault).
+Nested paths are relative to the including file. Use forward slashes and exact case.
+Only `.glsl` and `.glslinc` files inside the library are supported. Hidden paths are excluded.
+The viewer expands each normalized path once after template insertion and before shader wrapping.
+It reports missing files, cycles and limits (32 levels, 256 files, 4 Mi characters).
+Expansion is textual, including inside conditional branches. Keep includes outside `#if` blocks.
+Viewer directives stay in the note. Copying a block keeps its original include lines.
+
+Changes to dependencies refresh affected blocks with the note's autoplay setting.
+If an external file change is missed, run **Reload shader libraries and templates**.
+Thumbnails use expanded code, dimensions and accumulation settings.
+Run `npm run build` then `node --test tests/shader-includes.cjs` to check the resolver and bundle.
+
 ### Using Textures
 
 **Three ways to specify textures:**

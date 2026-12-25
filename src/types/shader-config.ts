@@ -7,4 +7,9 @@ export interface ShaderConfig {
 	iChannel1?: string;
 	iChannel2?: string;
 	iChannel3?: string;
+	buffer?: boolean;
+	bufferChannel?: number;
+	frames?: number;
+	width?: number;
+	height?: number;
 }

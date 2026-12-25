@@ -35,6 +35,10 @@ export class ThumbnailManager {
 		if (config) {
 			// Include settings that affect thumbnail appearance
 			hashInput += `|aspect:${config.aspect}`;
+			if (config.width) hashInput += `|width:${config.width}`;
+			if (config.height) hashInput += `|height:${config.height}`;
+			if (config.buffer) hashInput += `|buffer:${config.bufferChannel ?? 0}`;
+			if (config.frames) hashInput += `|frames:${config.frames}`;
 			if (config.template) hashInput += `|template:${config.template}`;
 			if (config.iChannel0) hashInput += `|ch0:${config.iChannel0}`;
 			if (config.iChannel1) hashInput += `|ch1:${config.iChannel1}`;
