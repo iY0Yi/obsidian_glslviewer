@@ -44,6 +44,9 @@ export class ThumbnailManager {
 			if (config.iChannel1) hashInput += `|ch1:${config.iChannel1}`;
 			if (config.iChannel2) hashInput += `|ch2:${config.iChannel2}`;
 			if (config.iChannel3) hashInput += `|ch3:${config.iChannel3}`;
+			for (const pass of config.passes ?? []) {
+				hashInput += `|pass:${pass.name}:${pass.channels.map(c => c?.buffer ?? c?.image ?? '').join(',')}`;
+			}
 		}
 
 		// Simple hash function for combined input

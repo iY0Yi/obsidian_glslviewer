@@ -1,6 +1,8 @@
 import { App, Component } from 'obsidian';
 import { TextureManager } from './texture-manager';
 import { ShaderCompiler } from './shader-compiler';
+import { MultiPass } from './multi-pass';
+import { PassConfig } from '../types/shader-config';
 
 const isWebGL2Context = (context: unknown): context is WebGL2RenderingContext =>
 	typeof WebGL2RenderingContext !== 'undefined' && context instanceof WebGL2RenderingContext;
@@ -38,6 +40,8 @@ export class GLSLRenderer extends Component {
 	public isWebGL2: boolean;
 	private isDestroyed: boolean = false; // Track if onunload has been called
 	private contextLost: boolean = false;
+	private multiPass: MultiPass | null = null;
+	private frameLimit: number = Infinity;
 	private onContextLostCallback: (() => void) | null = null;
 
 	// Ping-pong floating-point FBO state (multi-pass / feedback accumulation)
@@ -206,6 +210,48 @@ export class GLSLRenderer extends Component {
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			return { success: false, error: errorMessage };
 		}
+	}
+
+	/**
+	 * Load a multi-pass shader. Playback stops after `frames` frames and keeps the last picture.
+	 */
+	async loadPasses(passes: PassConfig[], sources: string[], frames?: number): Promise<void> {
+		const gl = this.gl;
+		if (!gl || !this.app) throw new Error('Renderer not initialized');
+		if (gl.isContextLost()) {
+			this.contextLost = true;
+			throw new Error('WebGL context is already lost. Another shader may have caused a GPU crash.');
+		}
+		if (!isWebGL2Context(gl)) throw new Error('Multi-pass shaders need WebGL2.');
+		this.multiPass = new MultiPass(gl, this.app);
+		this.frameLimit = frames ?? Infinity;
+		await this.multiPass.load(passes, sources);
+	}
+
+	private renderPasses(multiPass: MultiPass, time: number) {
+		if (!this.canvas || this.contextLost) return;
+		multiPass.render(this.canvas.width, this.canvas.height, {
+			time,
+			timeDelta: this.frameDelta,
+			frame: this.frameCount++,
+			mouse: [this.mousePosX, this.mousePosY, this.mouseOriX, this.mouseOriY],
+		});
+	}
+
+	/**
+	 * Draw a multi-pass still. Waits for the GPU between frames, so a heavy shader does not freeze the app.
+	 */
+	async capturePasses(quality: number = 0.92): Promise<Blob | null> {
+		const { multiPass, canvas } = this;
+		if (!multiPass || !canvas) return null;
+		const frames = Number.isFinite(this.frameLimit) ? this.frameLimit : 1;
+		for (let i = 0; i < frames; i++) {
+			if (i > 0) await multiPass.finish();
+			if (this.isDestroyed || this.contextLost) return null;
+			// A single frame uses iTime = 1, like single-pass thumbnails.
+			this.renderPasses(multiPass, frames === 1 ? 1 : (i + 1) * this.frameDelta);
+		}
+		return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
 	}
 
 	private setupUniforms() {
@@ -512,11 +558,20 @@ void main() {
 			this.pause();
 			return;
 		}
+		if (this.frameCount >= this.frameLimit) {
+			this.animationId = null;
+			return;
+		}
 		this.render();
 		this.animationId = requestAnimationFrame(this.animate);
 	}
 
 	private render(presentToScreen: boolean = true) {
+		if (this.multiPass) {
+			this.currentTime += this.frameDelta;
+			this.renderPasses(this.multiPass, this.currentTime);
+			return;
+		}
 		if (!this.program || !this.gl || this.contextLost) return;
 
 		const gl = this.gl;
@@ -837,6 +892,8 @@ void main() {
 		}
 
 		this.destroyPingPongBuffers();
+		this.multiPass?.destroy();
+		this.multiPass = null;
 
 		if (this.gl) {
 			if (this.blitProgram) {

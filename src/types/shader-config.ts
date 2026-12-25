@@ -1,3 +1,16 @@
+/** What an iChannel of one pass reads: another pass, or an image path in the vault. */
+export interface ChannelSource {
+	buffer?: string;
+	image?: string;
+}
+
+export interface PassConfig {
+	name: string;
+	code: string;
+	template?: string;
+	channels: (ChannelSource | undefined)[];
+}
+
 export interface ShaderConfig {
 	aspect: number;
 	autoplay: boolean;
@@ -12,4 +25,5 @@ export interface ShaderConfig {
 	frames?: number;
 	width?: number;
 	height?: number;
+	passes?: PassConfig[];
 }

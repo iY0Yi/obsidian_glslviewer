@@ -8,7 +8,7 @@ interface ObsidianPrism {
 	languages: Record<string, PrismLanguageGrammar>;
 }
 import { GLSLViewerSettings, DEFAULT_SETTINGS } from './src/types/settings';
-import { ShaderConfig } from './src/types/shader-config';
+import { ChannelSource, ShaderConfig } from './src/types/shader-config';
 import { wrapShaderCode } from './src/utils/shader-templates';
 import { GLSLViewerSettingTab } from './src/settings/settings-tab';
 import { GLSLRenderer } from './src/core/renderer';
@@ -17,6 +17,7 @@ import { ControlsManager } from './src/ui/controls';
 import { ErrorDisplay } from './src/ui/error-display';
 import { ThumbnailManager } from './src/utils/thumbnail-manager';
 import { expandIncludes } from './src/utils/shader-includes';
+import { passName, splitPasses, validatePasses } from './src/utils/passes';
 import { TemplateManager } from './src/utils/template-manager';
 import { registerGLSLViewerIcons } from './src/utils/icons';
 
@@ -213,6 +214,44 @@ export default class GLSLViewerPlugin extends Plugin {
 		await Promise.all(texturePromises);
 	}
 
+	/**
+	 * Read the whole block. In a multi-pass block, channels and templates before the first @pass apply to
+	 * every pass unless the pass sets its own. Viewer settings such as @frames count wherever they are.
+	 */
+	private parseBlock(source: string): ShaderConfig {
+		const config = this.parseShaderConfig(source);
+		const split = splitPasses(source);
+		if (!split) return config;
+		const { template } = this.parseShaderConfig(split.common);
+		for (const key of ['template', 'iChannel0', 'iChannel1', 'iChannel2', 'iChannel3'] as const) delete config[key];
+		const common = this.extractShaderCode(split.common);
+		config.passes = split.sections.map(section => {
+			const name = passName(section.name) ?? section.name;
+			const own = this.parseShaderConfig(section.source);
+			const shared = this.parseChannels(split.common, name);
+			return {
+				name,
+				code: common + '\n' + this.extractShaderCode(section.source),
+				template: own.template ?? template,
+				channels: this.parseChannels(section.source, name)
+					.map((channel, i) => (channel === undefined ? shared[i] : channel) ?? undefined),
+			};
+		});
+		return config;
+	}
+
+	// undefined: not written. null: "none", which clears a shared channel.
+	private parseChannels(source: string, self: string): (ChannelSource | null | undefined)[] {
+		return [0, 1, 2, 3].map(i => {
+			const match = new RegExp(`^\\s*(?://|/\\*|\\*)?\\s*@iChannel${i}:([^\\n]*)$`, 'm').exec(source);
+			if (!match) return undefined;
+			const value = match[1].replace(/\*\/.*$/, '').trim();
+			if (value.toLowerCase() === 'none') return null;
+			const buffer = value.toLowerCase() === 'self' ? self : passName(value);
+			return buffer ? { buffer } : { image: this.resolveTexturePath(value) };
+		});
+	}
+
 	private parseShaderConfig(source: string): ShaderConfig {
 		const config: ShaderConfig = {
 			aspect: this.settings.defaultAspect,
@@ -347,7 +386,9 @@ export default class GLSLViewerPlugin extends Plugin {
 		const lines = processedSource.split('\n');
 		const codeLines = lines.filter(line => {
 			const trimmed = line.trim();
-			return !trimmed.startsWith('//') || !trimmed.substring(2).trim().startsWith('@');
+			const comment = trimmed.substring(2).trim();
+			// Keep pass markers, which tell the reader where each pass starts.
+			return !trimmed.startsWith('//') || !comment.startsWith('@') || comment.startsWith('@pass:');
 		});
 
 		return codeLines.join('\n');
@@ -372,24 +413,41 @@ export default class GLSLViewerPlugin extends Plugin {
 	}
 
 	// Keep the unexpanded shader for the editor and for subsequent play/stop cycles.
-	private async prepareShader(shader: string, config: ShaderConfig, child: GLSLViewerChild) {
+	// Returns one source for each pass, or a single source for ordinary blocks.
+	private async prepareShader(shader: string, config: ShaderConfig, child: GLSLViewerChild): Promise<string[]> {
 		const dependencies = new Set<string>();
 		child.dependencies = dependencies;
-		if (config.template) {
-			dependencies.add(this.templateManager.getTemplatePath(config.template));
-			const template = await this.templateManager.loadAndApplyTemplate(config.template, shader);
-			if (template === null) throw new Error('Template not found: ' + config.template);
-			shader = template;
+		const expand = async (code: string, templateName?: string) => {
+			if (templateName) {
+				dependencies.add(this.templateManager.getTemplatePath(templateName));
+				const template = await this.templateManager.loadAndApplyTemplate(templateName, code);
+				if (template === null) throw new Error('Template not found: ' + templateName);
+				code = template;
+			}
+			return expandIncludes(code, path => {
+				dependencies.add(path);
+				return this.app.vault.adapter.read(path);
+			}, this.settings.libraryFolder);
+		};
+		if (!config.passes) return [await expand(shader, config.template)];
+
+		if (config.buffer) throw new Error('Use "@iChannel0: self" in a pass instead of @buffer.');
+		validatePasses(config.passes);
+		const sources: string[] = [];
+		for (const pass of config.passes) {
+			try {
+				sources.push(await expand(pass.code, pass.template));
+			} catch (error) {
+				throw new Error(`${pass.name}: ${error instanceof Error ? error.message : String(error)}`);
+			}
 		}
-		return expandIncludes(shader, path => {
-			dependencies.add(path);
-			return this.app.vault.adapter.read(path);
-		}, this.settings.libraryFolder);
+		return sources;
 	}
 
 	private async createGLSLViewer(viewer: ViewerContainer, shader: string, config: ShaderConfig, child: GLSLViewerChild) {
 		try {
-			const processed = await this.prepareShader(shader, config, child);
+			const sources = await this.prepareShader(shader, config, child);
+			const processed = sources.join('\n');
 			if (!child.current(viewer)) return;
 			if (!config.autoplay && await this.thumbnailManager.thumbnailExists(processed, config)) {
 				await this.displayThumbnail(processed, viewer, config);
@@ -397,7 +455,7 @@ export default class GLSLViewerPlugin extends Plugin {
 				return;
 			}
 
-			const renderer = await this.loadRenderer(viewer, shader, config, child, processed);
+			const renderer = await this.loadRenderer(viewer, shader, config, child, sources);
 			if (!renderer || !child.current(viewer)) return;
 			if (!config.autoplay) {
 				await this.generateThumbnailAndCleanup(processed, renderer, viewer, config, child);
@@ -418,11 +476,11 @@ export default class GLSLViewerPlugin extends Plugin {
 	}
 
 	private async loadRenderer(viewer: ViewerContainer, shader: string, config: ShaderConfig,
-		child: GLSLViewerChild, prepared?: string): Promise<GLSLRenderer | null> {
+		child: GLSLViewerChild, prepared?: string[]): Promise<GLSLRenderer | null> {
 		if (!child.current(viewer)) return null;
 		const container = viewer.getContainer();
 		try {
-			const source = prepared ?? await this.prepareShader(shader, config, child);
+			const sources = prepared ?? await this.prepareShader(shader, config, child);
 			if (!child.current(viewer)) return null;
 			new ErrorDisplay(container).hide();
 			const renderer = new GLSLRenderer(viewer.getCanvas(), this.app);
@@ -432,10 +490,14 @@ export default class GLSLViewerPlugin extends Plugin {
 				ErrorDisplay.createAndShow(container, 'WebGL context lost (GPU timeout). Try simplifying the shader.');
 				child.setRenderer(null);
 			});
-			const result = renderer.loadShader(wrapShaderCode(source, renderer.isWebGL2));
-			if (!result.success) throw new Error(result.error || 'Shader compilation failed!');
-			if (config.buffer) renderer.enablePingPong(config.bufferChannel ?? 0);
-			await this.loadTextures(renderer, config);
+			if (config.passes) {
+				await renderer.loadPasses(config.passes, sources, config.frames);
+			} else {
+				const result = renderer.loadShader(wrapShaderCode(sources[0], renderer.isWebGL2));
+				if (!result.success) throw new Error(result.error || 'Shader compilation failed!');
+				if (config.buffer) renderer.enablePingPong(config.bufferChannel ?? 0);
+				await this.loadTextures(renderer, config);
+			}
 			return child.current(viewer) && !renderer.getContextLost() ? renderer : null;
 		} catch (error) {
 			if (child.current(viewer)) {
@@ -557,7 +619,7 @@ export default class GLSLViewerPlugin extends Plugin {
 	private processGLSLBlockReadingMode(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) {
 		el.setAttribute('data-glsl-processed', 'true');
 
-		const config = this.parseShaderConfig(source);
+		const config = this.parseBlock(source);
 		const shaderCode = this.extractShaderCode(source);
 
 		const parent = el.parentElement;
@@ -649,7 +711,7 @@ export default class GLSLViewerPlugin extends Plugin {
 	private processGLSLBlockEditMode(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) {
 		el.setAttribute('data-glsl-processed', 'true');
 
-		const config = this.parseShaderConfig(source);
+		const config = this.parseBlock(source);
 		const shaderCode = this.extractShaderCode(source);
 
 		this.mountViewer(el, shaderCode, config, ctx);
@@ -780,7 +842,7 @@ export default class GLSLViewerPlugin extends Plugin {
 	private async generateThumbnailAndCleanup(processed: string, renderer: GLSLRenderer, viewer: ViewerContainer,
 		config: ShaderConfig, child: GLSLViewerChild) {
 		try {
-			const image = (config.buffer || (config.frames && config.frames > 1))
+			const image = config.passes ? await renderer.capturePasses() : (config.buffer || (config.frames && config.frames > 1))
 				? await renderer.captureAccumulated(config.frames ?? 1, 0.92)
 				: await renderer.captureAtTime(1.0);
 			if (image && child.current(viewer) && await this.thumbnailManager.saveThumbnail(processed, image, config)) {

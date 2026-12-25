@@ -49,8 +49,8 @@ export async function expandIncludes(
 			} catch (error) {
 				throw new Error(location + ': ' + String(error));
 			}
-			if (!/\.glsl(?:inc)?$/i.test(file)) {
-				throw new Error(location + ': expected .glsl or .glslinc: ' + file);
+			if (!/\.(?:glsl(?:inc)?|frag)$/i.test(file)) {
+				throw new Error(location + ': expected .glsl, .glslinc or .frag: ' + file);
 			}
 			if (stack.includes(file)) {
 				throw new Error(location + ': circular include: ' + [...stack, file].join(' → '));

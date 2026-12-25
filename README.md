@@ -125,7 +125,7 @@ vec4 map(vec3 p) {
 Use `#include "rainforest/components/leaf.glsl"` on its own line in a viewer block or template.
 Both start at **Shader library folder** (default `_glslviewer/libraries` in the vault).
 Nested paths are relative to the including file. Use forward slashes and exact case.
-Only `.glsl` and `.glslinc` files inside the library are supported. Hidden paths are excluded.
+Only `.glsl`, `.glslinc` and `.frag` files inside the library are supported. Hidden paths are excluded.
 The viewer expands each normalized path once after template insertion and before shader wrapping.
 It reports missing files, cycles and limits (32 levels, 256 files, 4 Mi characters).
 Expansion is textual, including inside conditional branches. Keep includes outside `#if` blocks.
@@ -134,7 +134,39 @@ Viewer directives stay in the note. Copying a block keeps its original include l
 Changes to dependencies refresh affected blocks with the note's autoplay setting.
 If an external file change is missed, run **Reload shader libraries and templates**.
 Thumbnails use expanded code, dimensions and accumulation settings.
-Run `npm run build` then `node --test tests/shader-includes.cjs` to check the resolver and bundle.
+Run `npm run build` then `node --test tests/shader-includes.cjs tests/passes.cjs` to check the resolver and bundle.
+
+### Multi-pass shaders
+
+Write each pass after a `@pass` directive. Passes are `BufferA` to `BufferD` and `Image`, which is required.
+
+````glsl
+```glsl
+// @viewer
+// @frames: 60
+#define SHARED 1.0
+
+// @pass: BufferA
+// @iChannel0: self
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    fragColor = texelFetch(iChannel0, ivec2(fragCoord), 0) + SHARED / 60.0;
+}
+
+// @pass: Image
+// @iChannel0: BufferA
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    fragColor = texelFetch(iChannel0, ivec2(fragCoord), 0);
+}
+```
+````
+
+- Code before the first `@pass` is added to every pass. `@iChannelN` and `@template` there are defaults for every pass. Use `@iChannelN: none` to clear one.
+- A channel is `BufferA` to `BufferD`, `self`, or an image. `self` is the previous frame of the same pass.
+- Passes run in the order they are written. Another buffer gives its latest result, so one written further down is a frame old. For Shadertoy, write A, B, C, D, Image. For ErnstRenderer, write D, C, B, A, Image.
+- Buffers have the canvas size, start at zero and are RGBA32F with nearest sampling, so bits packed with `uintBitsToFloat` survive. WebGL2 and `EXT_color_buffer_float` are required.
+- `iFrame` starts at 0. With `@frames: N`, playback stops after N frames and keeps the last picture, and the thumbnail uses the same N frames.
+- `@buffer: self` is for single-pass blocks only.
+- GLSL ES 3.00 does not allow `cond ? iChannel0 : iChannel1`. Choose the sampler with `#define` when porting from desktop GLSL.
 
 ### Using Textures
 
