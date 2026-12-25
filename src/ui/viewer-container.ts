@@ -14,18 +14,17 @@ export class ViewerContainer {
 	private playOverlayIcon: HTMLElement | null = null;
 
 	constructor(config: ShaderConfig, parentEl: HTMLElement, reuseContainer = false) {
-		this.container = reuseContainer ? parentEl : this.createContainer(parentEl, config);
+		this.container = reuseContainer ? parentEl : this.createContainer(parentEl);
 		this.placeholder = this.createPlaceholder(config);
 		this.canvas = this.createCanvas(config);
+		this.container.style.setProperty('--aspect-ratio', String(this.canvas.height / this.canvas.width));
 		this.controls = this.createControls();
 		this.createPlayElements(config);
 	}
 
-	private createContainer(parentEl: HTMLElement, config: ShaderConfig): HTMLElement {
+	private createContainer(parentEl: HTMLElement): HTMLElement {
 		const container = document.createElement('div');
 		container.className = 'glsl-viewer-container';
-		// アスペクト比をdata属性で設定し、CSSで処理
-		container.setAttribute('data-aspect-ratio', config.aspect.toString());
 		parentEl.appendChild(container);
 		return container;
 	}
